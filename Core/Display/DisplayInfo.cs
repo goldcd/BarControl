@@ -119,6 +119,35 @@ public class DisplayInfo : INotifyPropertyChanged
         ? $"Display {Index} ({DeviceName})"
         : FriendlyName;
 
+    /// <summary>
+    /// Extracts the stable vendor/model prefix (e.g. "MONITOR\MEI4024") from a PnP HardwareId
+    /// like "MONITOR\MEI4024\{4d36e96e-e325-11ce-bfc1-08002be10318}\0002", ignoring the trailing
+    /// driver instance number that Windows increments across GPU driver updates.
+    /// </summary>
+    public static string ExtractMonitorModelPrefix(string? identifier)
+    {
+        if (string.IsNullOrWhiteSpace(identifier))
+            return string.Empty;
+
+        var parts = identifier.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2 &&
+            (parts[0].Equals("MONITOR", StringComparison.OrdinalIgnoreCase) ||
+             parts[0].Equals("DISPLAY", StringComparison.OrdinalIgnoreCase)) &&
+            parts[1].Length >= 4)
+        {
+            return $"MONITOR\\{parts[1].ToUpperInvariant()}";
+        }
+
+        return string.Empty;
+    }
+
+    public string HardwareModelPrefix => ExtractMonitorModelPrefix(HardwareId);
+
+    public bool HasSpecificFriendlyName =>
+        !string.IsNullOrWhiteSpace(FriendlyName) &&
+        !FriendlyName.Equals("Generic PnP Monitor", StringComparison.OrdinalIgnoreCase) &&
+        !FriendlyName.StartsWith("Display ", StringComparison.OrdinalIgnoreCase);
+
     public bool ContainsPoint(int x, int y)
     {
         return x >= Left && x < Right && y >= Top && y < Bottom;

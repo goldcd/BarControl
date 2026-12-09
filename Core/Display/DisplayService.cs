@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Management;
@@ -62,13 +62,28 @@ public class DisplayService
                 string hardwareId = string.Empty;
                 string deviceString = string.Empty;
 
-                var dispDev = new Win32.DISPLAY_DEVICE();
-                dispDev.cb = Marshal.SizeOf<Win32.DISPLAY_DEVICE>();
-
-                if (Win32.EnumDisplayDevices(devName, 0, ref dispDev, 0))
+                // Prefer the active monitor entry (DISPLAY_DEVICE_ACTIVE = 0x1) on this adapter output,
+                // falling back to index 0 if flags are still transitioning during WM_DISPLAYCHANGE.
+                for (uint devIdx = 0; devIdx < 4; devIdx++)
                 {
-                    hardwareId = dispDev.DeviceID ?? string.Empty;
-                    deviceString = dispDev.DeviceString ?? string.Empty;
+                    var dispDev = new Win32.DISPLAY_DEVICE();
+                    dispDev.cb = Marshal.SizeOf<Win32.DISPLAY_DEVICE>();
+
+                    if (!Win32.EnumDisplayDevices(devName, devIdx, ref dispDev, 0))
+                        break;
+
+                    if (devIdx == 0)
+                    {
+                        hardwareId = dispDev.DeviceID ?? string.Empty;
+                        deviceString = dispDev.DeviceString ?? string.Empty;
+                    }
+
+                    if ((dispDev.StateFlags & 0x1) != 0 && !string.IsNullOrWhiteSpace(dispDev.DeviceID))
+                    {
+                        hardwareId = dispDev.DeviceID;
+                        deviceString = dispDev.DeviceString ?? deviceString;
+                        break;
+                    }
                 }
 
                 // Match with WMI friendly name
@@ -117,7 +132,7 @@ public class DisplayService
                     WorkRight = mi.rcWork.Right,
                     WorkBottom = mi.rcWork.Bottom,
                     IsOsPrimary = isPrimary,
-                    IsTargetPrimary = isPrimary, // Default target to OS primary
+                    IsTargetPrimary = false,
                     IsExcluded = false
                 };
 

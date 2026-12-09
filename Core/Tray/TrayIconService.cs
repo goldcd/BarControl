@@ -10,6 +10,10 @@ public class TrayIconService : IDisposable
 {
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _contextMenu;
+    private readonly ToolStripMenuItem _updateMenuItem;
+    private readonly ToolStripSeparator _updateSeparator;
+    private bool _isGuardActive = true;
+    private string? _availableUpdateVersion;
     private bool _isDisposed;
 
     public event Action? OnOpenRequested;
@@ -19,6 +23,15 @@ public class TrayIconService : IDisposable
     {
         _contextMenu = new ContextMenuStrip();
 
+        // Optional update banner item (hidden until an update is detected)
+        _updateMenuItem = new ToolStripMenuItem("Update Available", null, (s, e) => OnOpenRequested?.Invoke())
+        {
+            Visible = false,
+            ForeColor = System.Drawing.Color.FromArgb(37, 99, 235),
+            Font = new Font(_contextMenu.Font ?? SystemFonts.DefaultFont, FontStyle.Bold)
+        };
+        _updateSeparator = new ToolStripSeparator { Visible = false };
+
         // 1. Launch GUI option
         var openItem = new ToolStripMenuItem("Open BarControl", null, (s, e) => OnOpenRequested?.Invoke())
         {
@@ -27,6 +40,8 @@ public class TrayIconService : IDisposable
 
         var exitItem = new ToolStripMenuItem("Exit", null, (s, e) => OnExitRequested?.Invoke());
 
+        _contextMenu.Items.Add(_updateMenuItem);
+        _contextMenu.Items.Add(_updateSeparator);
         _contextMenu.Items.Add(openItem);
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(exitItem);
@@ -36,7 +51,7 @@ public class TrayIconService : IDisposable
             Text = "BarControl",
             Visible = true,
             ContextMenuStrip = _contextMenu,
-            Icon = CreateSoundbarIcon(true)
+            Icon = CreateSoundbarIcon(true, false)
         };
 
         // Single left-click directly opens the application GUI.
@@ -50,23 +65,60 @@ public class TrayIconService : IDisposable
         };
 
         _notifyIcon.DoubleClick += (s, e) => OnOpenRequested?.Invoke();
-    }
 
+        // Clicking the Windows toast / balloon notification opens BarControl so the user can press Update.
+        _notifyIcon.BalloonTipClicked += (s, e) => OnOpenRequested?.Invoke();
+    }
 
     public void SetGuardState(bool isEnabled)
     {
-        UpdateIconState(isEnabled);
-        _notifyIcon.Text = "BarControl";
+        _isGuardActive = isEnabled;
+        UpdateIconState();
+        UpdateTooltipText();
     }
 
-    private void UpdateIconState(bool active)
+    public void ShowUpdateNotification(string version)
+    {
+        if (_isDisposed) return;
+
+        _availableUpdateVersion = version;
+        _updateMenuItem.Text = $"New Version Available ({version}) — Open to Upgrade";
+        _updateMenuItem.Visible = true;
+        _updateSeparator.Visible = true;
+
+        UpdateIconState();
+        UpdateTooltipText();
+
+        _notifyIcon.ShowBalloonTip(
+            8000,
+            $"BarControl {version} Available",
+            $"A new version ({version}) is available. Click to open BarControl and upgrade.",
+            ToolTipIcon.Info);
+    }
+
+    private void UpdateTooltipText()
+    {
+        string text = string.IsNullOrEmpty(_availableUpdateVersion)
+            ? "BarControl"
+            : $"BarControl - Update {_availableUpdateVersion} available";
+
+        // WinForms NotifyIcon.Text limit safety
+        if (text.Length > 63)
+        {
+            text = text.Substring(0, 63);
+        }
+
+        _notifyIcon.Text = text;
+    }
+
+    private void UpdateIconState()
     {
         var oldIcon = _notifyIcon.Icon;
-        _notifyIcon.Icon = CreateSoundbarIcon(active);
+        _notifyIcon.Icon = CreateSoundbarIcon(_isGuardActive, !string.IsNullOrEmpty(_availableUpdateVersion));
         oldIcon?.Dispose();
     }
 
-    private static Icon CreateSoundbarIcon(bool active)
+    private static Icon CreateSoundbarIcon(bool active, bool hasUpdate = false)
     {
         // 32x32 high-visibility soundbar vector glyph
         using var bmp = new Bitmap(32, 32);
@@ -112,6 +164,15 @@ public class TrayIconService : IDisposable
         using (var grillePen = new Pen(accentColor, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
         {
             g.DrawLine(grillePen, 13f, 20.5f, 19f, 20.5f);
+        }
+
+        // 4. Optional update badge dot in top-right corner
+        if (hasUpdate)
+        {
+            using var badgeFill = new SolidBrush(System.Drawing.Color.FromArgb(59, 130, 246));
+            using var badgeOutline = new Pen(System.Drawing.Color.FromArgb(24, 26, 32), 1.5f);
+            g.FillEllipse(badgeFill, 21f, 2f, 9f, 9f);
+            g.DrawEllipse(badgeOutline, 21f, 2f, 9f, 9f);
         }
 
         IntPtr hIcon = bmp.GetHicon();

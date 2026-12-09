@@ -1,24 +1,28 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
+using Microsoft.Win32;
 using BarControl.Core.Audio;
 using BarControl.Core.Cec;
 using BarControl.Core.Cec.Native;
 using BarControl.Core.Config;
 using BarControl.Core.Display;
 using BarControl.Core.Engine;
+using BarControl.Core.Logging;
 using BarControl.Core.Startup;
 using BarControl.Core.Tray;
 using BarControl.Core.Update;
 
 namespace BarControl.UI;
 
-public class MainWindowViewModel : INotifyPropertyChanged
+public class MainWindowViewModel : INotifyPropertyChanged, IDisposable
 {
     private readonly WindowRelocationEngine _engine;
     private readonly TrayIconService _trayService;
@@ -59,9 +63,17 @@ public class MainWindowViewModel : INotifyPropertyChanged
 
     private readonly UpdateService _updateService = new();
     private UpdateInfo? _availableUpdate;
+    private string? _lastNotifiedUpdateVersion;
     private bool _isDownloadingUpdate;
     private string _updateButtonText = "Update";
     private DateTime _lastUpdateCheckUtc = DateTime.MinValue;
+    private CancellationTokenSource? _backgroundCts = new();
+    private CancellationTokenSource? _displayRefreshCts;
+    private readonly object _displayRefreshLock = new();
+    private bool _isLoadingDisplays;
+    private int _lastCecPowerStatus = LibCec.CEC_POWER_STATUS_UNKNOWN;
+    private string _lastLoggedTopologySignature = string.Empty;
+    private bool _isDisposed;
 
     public bool IsUpdateAvailable => _availableUpdate != null;
     public string? AvailableUpdateVersion => _availableUpdate?.Version;
@@ -109,6 +121,13 @@ public class MainWindowViewModel : INotifyPropertyChanged
                     UpdateButtonText = $"Update to {update.Version}";
                     OnPropertyChanged(nameof(IsUpdateAvailable));
                     OnPropertyChanged(nameof(AvailableUpdateVersion));
+
+                    if (!string.Equals(_lastNotifiedUpdateVersion, update.Version, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lastNotifiedUpdateVersion = update.Version;
+                        LogService.LogInfo($"Update: New version {update.Version} detected; showing tray notification.");
+                        _trayService.ShowUpdateNotification(update.Version);
+                    }
                 });
             }
         }
@@ -212,13 +231,114 @@ public class MainWindowViewModel : INotifyPropertyChanged
         _isGuardActive = _settings.IsGuardEnabled;
         _trayService.SetGuardState(_isGuardActive);
 
+        SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
+
         LoadDisplays();
+
+        // Schedule settle refreshes shortly after startup in case BarControl launched
+        // before a DisplayPort monitor or HDMI soundbar finished handshake at Windows login.
+        ScheduleDisplayRefresh(immediate: false);
+
+        StartBackgroundUpdateLoop();
+    }
+
+    private void StartBackgroundUpdateLoop()
+    {
+        var token = _backgroundCts?.Token ?? CancellationToken.None;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                // Initial check after login/startup once network and shell notification tray settle
+                await Task.Delay(TimeSpan.FromSeconds(5), token);
+                await CheckForUpdatesAsync(force: true);
+
+                // Retry once after 45s on cold boot in case Wi-Fi/Ethernet wasn't ready at 5s
+                if (_availableUpdate == null)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(45), token);
+                    if (_availableUpdate == null)
+                    {
+                        await CheckForUpdatesAsync(force: true);
+                    }
+                }
+
+                // Periodic check every 6 hours for always-on PCs
+                while (!token.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromHours(6), token);
+                    await CheckForUpdatesAsync(force: true);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, token);
+    }
+
+    private void OnSystemDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        ScheduleDisplayRefresh(immediate: true);
+    }
+
+    private void OnSystemPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+        {
+            ScheduleDisplayRefresh(immediate: true);
+
+            // Also check for updates after wake if we haven't checked in >4 hours
+            if ((DateTime.UtcNow - _lastUpdateCheckUtc).TotalHours >= 4)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(10000);
+                    await CheckForUpdatesAsync(force: true);
+                });
+            }
+        }
+    }
+
+    /// <summary>
+    /// Refreshes connected monitors and schedules delayed settle re-scans so slow DisplayPort link
+    /// training (e.g. QD-OLED wake from sleep) and HDMI audio endpoint arrivals are reliably picked up.
+    /// </summary>
+    public void ScheduleDisplayRefresh(bool immediate = true)
+    {
+        if (_isDisposed) return;
+
+        if (immediate)
+        {
+            Application.Current?.Dispatcher.InvokeAsync(LoadDisplays);
+        }
+
+        CancellationToken token;
+        lock (_displayRefreshLock)
+        {
+            _displayRefreshCts?.Cancel();
+            _displayRefreshCts?.Dispose();
+            _displayRefreshCts = new CancellationTokenSource();
+            token = _displayRefreshCts.Token;
+        }
 
         _ = Task.Run(async () =>
         {
-            await Task.Delay(2000);
-            await CheckForUpdatesAsync(force: true);
-        });
+            try
+            {
+                await Task.Delay(850, token);
+                Application.Current?.Dispatcher.InvokeAsync(LoadDisplays);
+
+                await Task.Delay(1800, token);
+                Application.Current?.Dispatcher.InvokeAsync(LoadDisplays);
+
+                await Task.Delay(3000, token);
+                Application.Current?.Dispatcher.InvokeAsync(LoadDisplays);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, token);
     }
 
     private void OnBitstreamProxyStateChanged()
@@ -238,6 +358,18 @@ public class MainWindowViewModel : INotifyPropertyChanged
 
     private void OnCecStateChanged()
     {
+        int currentPower = _cecService?.PowerStatus ?? LibCec.CEC_POWER_STATUS_UNKNOWN;
+        bool transitionedToOn = currentPower == LibCec.CEC_POWER_STATUS_ON &&
+                                _lastCecPowerStatus != LibCec.CEC_POWER_STATUS_ON;
+        _lastCecPowerStatus = currentPower;
+
+        if (transitionedToOn)
+        {
+            // When the soundbar finishes powering on via HDMI-CEC, rescan after brief settle
+            // so HDMI display HPD and WASAPI audio endpoints are picked up automatically.
+            ScheduleDisplayRefresh(immediate: false);
+        }
+
         Application.Current?.Dispatcher.InvokeAsync(() =>
         {
             OnPropertyChanged(nameof(IsCecConnected));
@@ -257,9 +389,9 @@ public class MainWindowViewModel : INotifyPropertyChanged
             if (_selectedSoundbar != value)
             {
                 _selectedSoundbar = value;
-                // Only persist the soundbar identifier if selecting a non-primary device,
-                // so temporary fallbacks during display re-enumeration don't overwrite saved settings.
-                if (value != null && !value.IsOsPrimary)
+                // Only persist the soundbar identifier on user selection (not transient re-enumerations)
+                // and never overwrite saved soundbar preference with the OS primary monitor.
+                if (!_isLoadingDisplays && value != null && !value.IsOsPrimary)
                 {
                     _settings.SelectedSoundbarIdentifier = !string.IsNullOrEmpty(value.HardwareId) ? value.HardwareId : value.FriendlyName;
                     SaveSettings();
@@ -399,12 +531,12 @@ public class MainWindowViewModel : INotifyPropertyChanged
 
             if (SelectedSoundbar.IsExcluded != value)
             {
+                SetDisplayExcludedPreference(SelectedSoundbar, value);
                 SelectedSoundbar.IsExcluded = value;
                 if (value && !IsGuardActive)
                 {
                     IsGuardActive = true;
                 }
-                UpdateExcludedSettingsList();
                 SyncConfiguration();
                 SaveSettings();
                 OnPropertyChanged();
@@ -790,72 +922,140 @@ public class MainWindowViewModel : INotifyPropertyChanged
 
     public void LoadDisplays()
     {
-        Displays.Clear();
-        var monitors = DisplayService.GetConnectedMonitors();
+        if (_isLoadingDisplays) return;
 
-        foreach (var m in monitors)
+        bool shouldSweepAfterLoad = false;
+        _isLoadingDisplays = true;
+        try
         {
-            // Restore saved settings — NEVER allow the OS Primary monitor to be excluded
-            if (!m.IsOsPrimary &&
-                (_settings.ExcludedIdentifiers.Contains(m.HardwareId) ||
-                 _settings.ExcludedIdentifiers.Contains(m.DeviceName) ||
-                 _settings.ExcludedIdentifiers.Contains(m.FriendlyName)))
-            {
-                m.IsExcluded = true;
-            }
+            var monitors = DisplayService.GetConnectedMonitors();
 
-            if (!string.IsNullOrEmpty(_settings.TargetPrimaryHardwareId) &&
-                (m.HardwareId == _settings.TargetPrimaryHardwareId || m.DeviceName == _settings.TargetPrimaryDeviceName))
+            foreach (var m in monitors)
             {
-                m.IsTargetPrimary = true;
-            }
-
-            if (m.HasAudioEndpoint)
-            {
-                bool isDisabled = _settings.DisabledAudioKeepAliveMonitors.Contains(m.HardwareId) ||
-                                  _settings.DisabledAudioKeepAliveMonitors.Contains(m.FriendlyName) ||
-                                  (!string.IsNullOrEmpty(m.AudioEndpointId) && _settings.DisabledAudioKeepAliveMonitors.Contains(m.AudioEndpointId));
-                m.KeepAudioAlive = !isDisabled;
-            }
-
-            m.PropertyChanged += (s, e) =>
-            {
-                if (e.PropertyName is nameof(DisplayInfo.IsExcluded) or nameof(DisplayInfo.IsTargetPrimary))
+                // Restore saved settings — NEVER allow the currently active OS Primary monitor to be excluded
+                // (e.g. if the main DisplayPort monitor is asleep and the soundbar is temporarily the sole active screen).
+                if (!m.IsOsPrimary && MatchesSavedIdentifiers(m, _settings.ExcludedIdentifiers, monitors))
                 {
-                    OnDisplaySettingChanged(m, e.PropertyName);
+                    m.IsExcluded = true;
                 }
-                else if (e.PropertyName == nameof(DisplayInfo.KeepAudioAlive))
-                {
-                    OnDisplayAudioSettingChanged(m);
-                }
-            };
 
-            Displays.Add(m);
+                if (m.HasAudioEndpoint)
+                {
+                    bool isDisabled = MatchesSavedIdentifiers(m, _settings.DisabledAudioKeepAliveMonitors, monitors) ||
+                                      (!string.IsNullOrEmpty(m.AudioEndpointId) && _settings.DisabledAudioKeepAliveMonitors.Contains(m.AudioEndpointId));
+                    m.KeepAudioAlive = !isDisabled;
+                }
+            }
+
+            Displays.Clear();
+            foreach (var m in monitors)
+            {
+                Displays.Add(m);
+            }
+
+            EnsureValidTargetPrimary(monitors);
+
+            // Subscribe PropertyChanged AFTER initial flags are finalized so initialization never triggers settings mutations
+            foreach (var m in monitors)
+            {
+                var captured = m;
+                captured.PropertyChanged += (s, e) =>
+                {
+                    if (_isLoadingDisplays) return;
+
+                    if (e.PropertyName is nameof(DisplayInfo.IsExcluded) or nameof(DisplayInfo.IsTargetPrimary))
+                    {
+                        OnDisplaySettingChanged(captured, e.PropertyName);
+                    }
+                    else if (e.PropertyName == nameof(DisplayInfo.KeepAudioAlive))
+                    {
+                        OnDisplayAudioSettingChanged(captured);
+                    }
+                };
+            }
+
+            // Auto-select soundbar: match saved setting (preferring non-primary), or non-primary display with audio endpoint, or first non-primary
+            DisplayInfo? savedMatch = null;
+            if (!string.IsNullOrEmpty(_settings.SelectedSoundbarIdentifier))
+            {
+                var singleSavedList = new[] { _settings.SelectedSoundbarIdentifier };
+                savedMatch = Displays.FirstOrDefault(d => !d.IsOsPrimary && MatchesSavedIdentifiers(d, singleSavedList, monitors))
+                          ?? Displays.FirstOrDefault(d => MatchesSavedIdentifiers(d, singleSavedList, monitors));
+            }
+
+            SelectedSoundbar = savedMatch
+                               ?? Displays.FirstOrDefault(d => !d.IsOsPrimary && d.HasAudioEndpoint)
+                               ?? Displays.FirstOrDefault(d => !d.IsOsPrimary)
+                               ?? Displays.FirstOrDefault();
+
+            SyncConfiguration();
+            UpdateAudioKeepAliveTargets();
+            UpdateBitstreamProxyTarget();
+
+            string signature = string.Join(" | ", Displays.Select(d =>
+                $"{d.DisplayTitle}[{d.DeviceName},Id={d.HardwareId},OsPri={d.IsOsPrimary},TgtPri={d.IsTargetPrimary},Excl={d.IsExcluded},Audio={d.HasAudioEndpoint}]"));
+            if (signature != _lastLoggedTopologySignature)
+            {
+                _lastLoggedTopologySignature = signature;
+                LogService.LogInfo($"Displays: Topology updated -> {signature}");
+            }
+
+            shouldSweepAfterLoad = IsGuardActive && Displays.Any(d => d.IsExcluded && !d.IsOsPrimary && !d.IsTargetPrimary);
+        }
+        finally
+        {
+            _isLoadingDisplays = false;
         }
 
-        // If the saved target primary monitor is no longer connected, clear the stale reference
-        if (!string.IsNullOrEmpty(_settings.TargetPrimaryHardwareId) &&
-            !monitors.Any(m => m.HardwareId == _settings.TargetPrimaryHardwareId || m.DeviceName == _settings.TargetPrimaryDeviceName))
+        // Always force UI bindings to re-evaluate after display re-enumeration
+        OnPropertyChanged(nameof(SelectedSoundbar));
+        OnPropertyChanged(nameof(IsPhantomDisplayGuardEnabled));
+        OnPropertyChanged(nameof(CanEnablePhantomDisplayGuard));
+        OnPropertyChanged(nameof(PhantomDisplayGuardToolTip));
+        OnPropertyChanged(nameof(IsAudioKeepAliveEnabled));
+
+        if (shouldSweepAfterLoad)
         {
-            _settings.TargetPrimaryHardwareId = null;
-            _settings.TargetPrimaryDeviceName = null;
-            SaveSettings();
+            SweepNow();
+        }
+    }
+
+    private static bool MatchesSavedIdentifiers(DisplayInfo display, IEnumerable<string> savedIdentifiers, IReadOnlyList<DisplayInfo> connectedMonitors)
+    {
+        string modelPrefix = display.HardwareModelPrefix;
+        bool isUniqueModelPrefix = !string.IsNullOrEmpty(modelPrefix) &&
+                                   connectedMonitors.Count(m => string.Equals(m.HardwareModelPrefix, modelPrefix, StringComparison.OrdinalIgnoreCase)) == 1;
+
+        foreach (var saved in savedIdentifiers)
+        {
+            if (string.IsNullOrWhiteSpace(saved))
+                continue;
+
+            if (!string.IsNullOrEmpty(display.HardwareId) &&
+                string.Equals(display.HardwareId, saved, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (display.HasSpecificFriendlyName &&
+                string.Equals(display.FriendlyName, saved, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Fallback: match MONITOR\<VendorModel> prefix across GPU driver upgrades (where \0002 increments to \0003)
+            if (isUniqueModelPrefix)
+            {
+                string savedPrefix = DisplayInfo.ExtractMonitorModelPrefix(saved);
+                if (!string.IsNullOrEmpty(savedPrefix) &&
+                    string.Equals(modelPrefix, savedPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
         }
 
-        EnsureValidTargetPrimary();
-
-        // Auto-select soundbar: match saved setting, or non-primary display with audio endpoint (e.g. SOUNDSLAYER), or first non-primary
-        SelectedSoundbar = Displays.FirstOrDefault(d => !string.IsNullOrEmpty(_settings.SelectedSoundbarIdentifier) &&
-                                                        (d.HardwareId == _settings.SelectedSoundbarIdentifier || d.FriendlyName == _settings.SelectedSoundbarIdentifier))
-                           ?? Displays.FirstOrDefault(d => !d.IsOsPrimary && d.HasAudioEndpoint)
-                           ?? Displays.FirstOrDefault(d => !d.IsOsPrimary)
-                           ?? Displays.FirstOrDefault();
-
-        // Note: Do NOT call UpdateExcludedSettingsList() here. Calling it during LoadDisplays()
-        // would wipe out saved excluded identifiers if the soundbar was temporarily in standby/disconnected!
-        SyncConfiguration();
-        UpdateAudioKeepAliveTargets();
-        UpdateBitstreamProxyTarget();
+        return false;
     }
 
     private void UpdateBitstreamProxyTarget()
@@ -872,68 +1072,95 @@ public class MainWindowViewModel : INotifyPropertyChanged
         _bitstreamProxyService.SetTargetEndpoint(endpointId);
     }
 
-    private void EnsureValidTargetPrimary()
+    private void EnsureValidTargetPrimary(IReadOnlyList<DisplayInfo> monitors)
     {
-        // Primary monitor can never be excluded
+        // OS Primary monitor can never be excluded
         foreach (var d in Displays.Where(d => d.IsOsPrimary))
         {
             d.IsExcluded = false;
         }
 
-        var target = Displays.FirstOrDefault(d => d.IsTargetPrimary && !d.IsExcluded);
-        if (target == null)
-        {
-            target = Displays.FirstOrDefault(d => d.IsOsPrimary && !d.IsExcluded)
-                     ?? Displays.FirstOrDefault(d => !d.IsExcluded);
+        // Determine the single valid Target Primary monitor:
+        // 1. Prefer the active OS Primary monitor (never match by volatile \\.\DISPLAYx DeviceName!)
+        // 2. Fallback to a saved TargetPrimaryHardwareId ONLY if it is connected, not excluded, and not a saved excluded soundbar
+        // 3. Fallback to any non-excluded monitor
+        DisplayInfo? target = Displays.FirstOrDefault(d => d.IsOsPrimary && !d.IsExcluded);
 
-            if (target != null)
-            {
-                foreach (var d in Displays) d.IsTargetPrimary = (d == target);
-                _settings.TargetPrimaryHardwareId = target.HardwareId;
-                _settings.TargetPrimaryDeviceName = target.DeviceName;
-                SaveSettings();
-            }
+        if (target == null && !string.IsNullOrEmpty(_settings.TargetPrimaryHardwareId))
+        {
+            target = Displays.FirstOrDefault(d =>
+                !d.IsExcluded &&
+                string.Equals(d.HardwareId, _settings.TargetPrimaryHardwareId, StringComparison.OrdinalIgnoreCase) &&
+                !MatchesSavedIdentifiers(d, _settings.ExcludedIdentifiers, monitors));
+        }
+
+        target ??= Displays.FirstOrDefault(d => !d.IsExcluded);
+
+        // Enforce strictly at most ONE monitor with IsTargetPrimary == true
+        foreach (var d in Displays)
+        {
+            d.IsTargetPrimary = (target != null && ReferenceEquals(d, target));
+        }
+
+        // Clear legacy volatile DeviceName or any accidentally-persisted soundbar TargetPrimaryHardwareId
+        if (_settings.TargetPrimaryDeviceName != null ||
+            (!string.IsNullOrEmpty(_settings.TargetPrimaryHardwareId) &&
+             _settings.ExcludedIdentifiers.Contains(_settings.TargetPrimaryHardwareId)))
+        {
+            _settings.TargetPrimaryDeviceName = null;
+            _settings.TargetPrimaryHardwareId = (target != null && !MatchesSavedIdentifiers(target, _settings.ExcludedIdentifiers, monitors))
+                ? target.HardwareId
+                : null;
+            SaveSettings();
         }
     }
 
     private void OnDisplaySettingChanged(DisplayInfo display, string propertyName)
     {
-        if (propertyName == nameof(DisplayInfo.IsExcluded) && display.IsExcluded && (display.IsTargetPrimary || display.IsOsPrimary))
+        if (_isLoadingDisplays) return;
+
+        if (propertyName == nameof(DisplayInfo.IsExcluded))
         {
-            // Refuse to exclude primary display
-            display.IsExcluded = false;
-            return;
+            if (display.IsExcluded && (display.IsTargetPrimary || display.IsOsPrimary))
+            {
+                // Refuse to exclude primary display
+                display.IsExcluded = false;
+                return;
+            }
+
+            SetDisplayExcludedPreference(display, display.IsExcluded);
         }
 
-        UpdateExcludedSettingsList();
         SyncConfiguration();
         SaveSettings();
         OnPropertyChanged(nameof(IsPhantomDisplayGuardEnabled));
         OnPropertyChanged(nameof(CanEnablePhantomDisplayGuard));
     }
 
-    private void UpdateExcludedSettingsList()
+    private void SetDisplayExcludedPreference(DisplayInfo display, bool isExcluded)
     {
-        // Synchronize currently connected displays into the saved excluded list without wiping
-        // settings for temporarily disconnected devices (e.g. soundbars in sleep/standby).
-        foreach (var d in Displays)
+        string modelPrefix = display.HardwareModelPrefix;
+
+        if (!isExcluded)
         {
-            if (d.IsOsPrimary || d.IsTargetPrimary || !d.IsExcluded)
+            _settings.ExcludedIdentifiers.RemoveAll(saved =>
+                (!string.IsNullOrEmpty(display.HardwareId) && string.Equals(saved, display.HardwareId, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(display.FriendlyName) && string.Equals(saved, display.FriendlyName, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(display.DeviceName) && string.Equals(saved, display.DeviceName, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(modelPrefix) && string.Equals(DisplayInfo.ExtractMonitorModelPrefix(saved), modelPrefix, StringComparison.OrdinalIgnoreCase)));
+        }
+        else
+        {
+            if (!string.IsNullOrEmpty(display.HardwareId) &&
+                !_settings.ExcludedIdentifiers.Any(s => string.Equals(s, display.HardwareId, StringComparison.OrdinalIgnoreCase)))
             {
-                // Remove if unexcluded or primary
-                if (!string.IsNullOrEmpty(d.HardwareId)) _settings.ExcludedIdentifiers.Remove(d.HardwareId);
-                if (!string.IsNullOrEmpty(d.FriendlyName)) _settings.ExcludedIdentifiers.Remove(d.FriendlyName);
-                if (!string.IsNullOrEmpty(d.DeviceName)) _settings.ExcludedIdentifiers.Remove(d.DeviceName);
+                _settings.ExcludedIdentifiers.Add(display.HardwareId);
             }
-            else
+
+            if (display.HasSpecificFriendlyName &&
+                !_settings.ExcludedIdentifiers.Any(s => string.Equals(s, display.FriendlyName, StringComparison.OrdinalIgnoreCase)))
             {
-                // Add preferred identifier if not already present
-                string idToAdd = !string.IsNullOrEmpty(d.HardwareId) ? d.HardwareId :
-                                (!string.IsNullOrEmpty(d.FriendlyName) ? d.FriendlyName : d.DeviceName);
-                if (!string.IsNullOrEmpty(idToAdd) && !_settings.ExcludedIdentifiers.Contains(idToAdd))
-                {
-                    _settings.ExcludedIdentifiers.Add(idToAdd);
-                }
+                _settings.ExcludedIdentifiers.Add(display.FriendlyName);
             }
         }
     }
@@ -994,5 +1221,43 @@ public class MainWindowViewModel : INotifyPropertyChanged
     protected void OnPropertyChanged([CallerMemberName] string? propertyName = null)
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+
+    public void Dispose()
+    {
+        if (_isDisposed) return;
+        _isDisposed = true;
+
+        SystemEvents.DisplaySettingsChanged -= OnSystemDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
+
+        if (_cecService != null)
+        {
+            _cecService.StateChanged -= OnCecStateChanged;
+        }
+
+        if (_bitstreamProxyService != null)
+        {
+            _bitstreamProxyService.StateChanged -= OnBitstreamProxyStateChanged;
+        }
+
+        try
+        {
+            _backgroundCts?.Cancel();
+            _backgroundCts?.Dispose();
+            _backgroundCts = null;
+        }
+        catch { }
+
+        lock (_displayRefreshLock)
+        {
+            try
+            {
+                _displayRefreshCts?.Cancel();
+                _displayRefreshCts?.Dispose();
+                _displayRefreshCts = null;
+            }
+            catch { }
+        }
     }
 }

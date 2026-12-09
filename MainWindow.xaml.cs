@@ -43,10 +43,8 @@ public partial class MainWindow : Window
         if (msg == Win32.WM_DISPLAYCHANGE)
         {
             // Windows display resolution or monitor setup changed!
-            Dispatcher.InvokeAsync(() =>
-            {
-                ViewModel.LoadDisplays();
-            });
+            // Refresh immediately and run delayed settle scans for slow DisplayPort/HDMI handshakes.
+            ViewModel.ScheduleDisplayRefresh(immediate: true);
         }
         return IntPtr.Zero;
     }

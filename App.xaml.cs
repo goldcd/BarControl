@@ -125,6 +125,7 @@ public partial class App : Application
 
         if (_viewModel != null)
         {
+            _viewModel.LoadDisplays();
             _ = _viewModel.CheckForUpdatesAsync();
         }
     }
@@ -141,6 +142,7 @@ public partial class App : Application
         {
             LogService.LogInfo("App: Shutdown requested from Tray or User");
             _mainWindow?.RequestExplicitExit();
+            _viewModel?.Dispose();
             _bitstreamProxyService?.Dispose();
             _cecService?.Dispose();
             _audioService?.Dispose();
@@ -181,6 +183,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         LogService.LogInfo("App: OnExit triggered");
+        _viewModel?.Dispose();
         _bitstreamProxyService?.Dispose();
         _cecService?.Dispose();
         _audioService?.Dispose();
