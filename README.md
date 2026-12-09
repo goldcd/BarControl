@@ -1,6 +1,7 @@
 # BarControl
 
-A lightweight Windows system tray utility designed for seamless HDMI soundbar and AV receiver integration. BarControl solves the everyday headaches of connecting an HDMI soundbar to a PC: guarding phantom displays, preventing audio sleep/clipping, bridging Dolby Atmos volume controls, and providing **HDMI-CEC hardware power & volume management** via the **Pulse-Eight USB-CEC Adapter**.
+A lightweight Windows system tray utility designed for seamless HDMI soundbar and AV receiver integration. BarControl solves the everyday headaches of connecting an HDMI soundbar to a PC: guarding phantom displays, preventing audio sleep/clipping, bridging Dolby Atmos volume controls, and optionally providing **HDMI-CEC hardware power & volume management** via the **Pulse-Eight USB-CEC Adapter**.
+It fully supersedes the previous NOTM app (https://github.com/goldcd/NOTM). 
 
 ![BarControl Screenshot](Assets/barcontrol-ui.png)
 
@@ -38,7 +39,7 @@ A lightweight Windows system tray utility designed for seamless HDMI soundbar an
 - **For HDMI-CEC Power & Volume Features**: Requires a **[Pulse-Eight USB-CEC Adapter](https://www.pulse-eight.com/p/104/usb-hdmi-cec-adapter)** connected between your PC and soundbar, with the Pulse-Eight USB serial driver installed so the adapter appears as a COM port in Windows Device Manager (you do *not* need the Pulse-Eight tray application or Kodi installed).
   *(Note: Phantom Display Guard and Continuous Audio Keep-Alive work with any HDMI soundbar even without a USB-CEC adapter.)*
 
-### ⚡ Getting Started
+### Getting Started
 
 #### Option A: One-Line PowerShell Installer (Recommended)
 Open PowerShell (no administrator rights required) and paste:
